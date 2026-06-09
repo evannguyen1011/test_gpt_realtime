@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<title>GPT Realtime Test</title>
+<style>
+  body { font-family: sans-serif; max-width: 600px; margin: 40px auto; padding: 0 16px; }
+  input, select { width: 100%; padding: 6px; margin: 4px 0 12px; box-sizing: border-box; }
+  button { padding: 8px 16px; cursor: pointer; margin-right: 8px; }
+  #log { border: 1px solid #ccc; height: 180px; overflow-y: auto; padding: 8px; font-size: 0.85rem; font-family: monospace; margin-top: 12px; }
+  #transcript, #response { border: 1px solid #ddd; padding: 8px; min-height: 36px; margin: 4px 0 12px; color: #333; }
+</style>
+</head>
+<body>
+
+<h2>GPT Realtime Test</h2>
+
+<label>API Key</label>
+<input type="password" id="apiKey" placeholder="sk-..." />
+
+<label>Model</label>
+<input type="text" id="model" value="gpt-realtime-2" />
+
+<label>Ngôn ngữ</label>
+<select id="language">
+  <option value="vi">Tiếng Việt</option>
+  <option value="">Auto</option>
+  <option value="en">English</option>
+</select>
+
+<button id="connectBtn" onclick="toggleConnect()">Kết nối</button>
+<button onclick="listModels()">📋 Models</button>
+<span id="status">Chưa kết nối</span>
+
+<br><br>
+<button id="micBtn" disabled onclick="toggleRecording()">🎤 Nhấn để nói</button>
+
+<p><b>Bạn nói:</b></p>
+<div id="transcript">…</div>
+<p><b>AI trả lời:</b></p>
+<div id="response">…</div>
+
+<div id="log"></div>
+
+<script>
+let ws, audioCtx, mediaStream, processor, isRecording = false, commitTs;
+let playCtx, playTime = 0, pendingResp = '';
+
+function log(msg) {
+  const el = document.getElementById('log');
+  el.innerHTML += `<div>[${new Date().toLocaleTimeString()}] ${msg}</div>`;
+  el.scrollTop = el.scrollHeight;
+}
+
+function toggleConnect() {
+  if (ws && ws.readyState === WebSocket.OPEN) { ws.close(); return; }
+  const apiKey = document.getElementById('apiKey').value.trim();
+  if (!apiKey) { alert('Nhập API key!'); return; }
+  const model = document.getElementById('model').value.trim();
+  document.getElementById('connectBtn').textContent = 'Đang kết nối…';
+  ws = new WebSocket(`ws://localhost:3000/ws?apiKey=${encodeURIComponent(apiKey)}&model=${encodeURIComponent(model)}`);
+  ws.onopen = () => {
+    log('Đã kết nối');
+    document.getElementById('status').textContent = 'Đã kết nối';
+    document.getElementById('connectBtn').textContent = 'Ngắt kết nối';
+    document.getElementById('micBtn').disabled = false;
+    configureSession();
+  };
+  ws.onmessage = (ev) => { try { handleEvent(JSON.parse(ev.data)); } catch(_) {} };
+  ws.onerror = () => log('Lỗi kết nối — server.py đang chạy chưa?');
+  ws.onclose = (ev) => {
+    log(`Đóng (code ${ev.code})`);
+    document.getElementById('status').textContent = 'Chưa kết nối';
+    document.getElementById('connectBtn').textContent = 'Kết nối';
+    document.getElementById('micBtn').disabled = true;
+    if (isRecording) stopRecording(false);
+    ws = null;
+  };
+}
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+}
+
+function configureSession() {
+  const lang = document.getElementById('language').value;
+  send({
+    type: 'session.update',
+    session: {
+      type: 'realtime',
+      output_modalities: ['audio'],
+      instructions: 'Trả lời ngắn gọn bằng tiếng Việt.',
+      tools: [],
+      max_output_tokens: 'inf',
+      audio: {
+        input: {
+          format: { type: 'audio/pcm', rate: 24000 },
+          transcription: { model: 'gpt-realtime-whisper', ...(lang ? { language: lang } : {}) },
+          noise_reduction: { type: 'far_field' },
+          turn_detection: null,
+        },
+        output: {
+          format: { type: 'audio/pcm', rate: 24000 },
+          voice: 'marin',
+        },
+      },
+    },
+  });
+}
+
+function handleEvent(ev) {
+  switch (ev.type) {
+    case 'session.created': log('Session: ' + ev.session.id); break;
+    case 'conversation.item.input_audio_transcription.delta':
+      document.getElementById('transcript').textContent =
+        (document.getElementById('transcript').dataset.text || '') + (ev.delta || '');
+      document.getElementById('transcript').dataset.text =
+        (document.getElementById('transcript').dataset.text || '') + (ev.delta || '');
+      break;
+    case 'conversation.item.input_audio_transcription.completed':
+      document.getElementById('transcript').dataset.text = '';
+      break;
+    case 'response.created':
+      if (commitTs) { log('Latency: ' + (Date.now() - commitTs) + 'ms'); commitTs = null; }
+      pendingResp = '';
+      document.getElementById('transcript').dataset.text = '';
+      document.getElementById('response').textContent = '…';
+      break;
+    case 'response.output_audio_transcript.delta':
+      pendingResp += ev.delta || '';
+      document.getElementById('response').textContent = pendingResp;
+      break;
+    case 'response.output_audio.delta': if (ev.delta) playAudioChunk(ev.delta); break;
+    case 'response.done': log('Xong'); break;
+    case 'error': log('Lỗi: ' + (ev.error?.message || JSON.stringify(ev.error))); break;
+  }
+}
+
+async function toggleRecording() {
+  if (isRecording) { stopRecording(true); return; }
+  if (playCtx) { try { await playCtx.suspend(); } catch(_) {} }
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, sampleRate: 24000, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+  } catch(e) { log('Lỗi mic: ' + e.message); return; }
+  audioCtx = new AudioContext({ sampleRate: 24000 });
+  const src = audioCtx.createMediaStreamSource(mediaStream);
+  processor = audioCtx.createScriptProcessor(2048, 1, 1);
+  processor.onaudioprocess = (e) => {
+    if (!isRecording) return;
+    const pcm16 = float32ToInt16(e.inputBuffer.getChannelData(0));
+    send({ type: 'input_audio_buffer.append', audio: bufToBase64(pcm16.buffer) });
+  };
+  src.connect(processor);
+  processor.connect(audioCtx.destination);
+  isRecording = true;
+  document.getElementById('micBtn').textContent = '⏹ Đang ghi… (bấm để gửi)';
+  log('Bắt đầu ghi âm');
+}
+
+async function stopRecording(commit) {
+  if (!isRecording) return;
+  isRecording = false;
+  if (processor) { processor.disconnect(); processor = null; }
+  if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+  if (audioCtx) { audioCtx.close(); audioCtx = null; }
+  document.getElementById('micBtn').textContent = '🎤 Nhấn để nói';
+  if (playCtx) { try { await playCtx.resume(); } catch(_) {} }
+  if (commit) {
+    send({ type: 'input_audio_buffer.commit' });
+    send({ type: 'response.create' });
+    commitTs = Date.now();
+    log('Đã gửi — đợi phản hồi…');
+  }
+}
+
+function playAudioChunk(base64) {
+  const bytes = base64ToUint8(base64);
+  const i16 = new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 2);
+  const f32 = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+  if (!playCtx) { playCtx = new AudioContext({ sampleRate: 24000 }); playTime = 0; }
+  const buf = playCtx.createBuffer(1, f32.length, 24000);
+  buf.copyToChannel(f32, 0);
+  const src = playCtx.createBufferSource();
+  src.buffer = buf; src.connect(playCtx.destination);
+  const at = Math.max(playCtx.currentTime + 0.01, playTime);
+  src.start(at); playTime = at + buf.duration;
+}
+
+async function listModels() {
+  const apiKey = document.getElementById('apiKey').value.trim();
+  if (!apiKey) { alert('Nhập API key!'); return; }
+  const r = await fetch(`/models?apiKey=${encodeURIComponent(apiKey)}`);
+  const data = await r.json();
+  if (!r.ok) { log('Lỗi: ' + data.error?.message); return; }
+  const realtime = data.data.map(m => m.id).filter(id => id.includes('realtime')).sort();
+  if (realtime.length === 0) log('Không thấy model realtime nào');
+  else { log('Models: ' + realtime.join(', ')); document.getElementById('model').value = realtime[0]; }
+}
+
+function float32ToInt16(f32) {
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) { const s = Math.max(-1, Math.min(1, f32[i])); out[i] = s < 0 ? s * 32768 : s * 32767; }
+  return out;
+}
+function bufToBase64(buf) {
+  let s = ''; const b = new Uint8Array(buf);
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s);
+}
+function base64ToUint8(b64) {
+  const bin = atob(b64); const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+</script>
+</body>
+</html>
